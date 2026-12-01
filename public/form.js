@@ -528,7 +528,8 @@ form.addEventListener('submit', async (e) => {
         const response = await fetch(`${API_BASE}/submit-form`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
+            // reCAPTCHA tokens last two minutes, so fetch one right at submit
+            body: JSON.stringify({ ...data, recaptchaToken: await getRecaptchaToken('submit_form') })
         });
 
         const result = await response.json();

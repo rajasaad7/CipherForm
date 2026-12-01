@@ -1,6 +1,7 @@
 // Use stateless HMAC-based OTP storage
 const { createOTPToken, checkRateLimit, generateOTP, normalizeEmail } = require('./otp-storage');
 const { verifyRecaptcha } = require('./recaptcha');
+const { isBlockedEmailDomain } = require('./email-policy');
 
 // Configuration
 const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
@@ -184,6 +185,19 @@ exports.handler = async (event) => {
     }
 
     const normalizedEmail = normalizeEmail(email);
+
+    // Throwaway inboxes and domains that can't receive mail
+    if (isBlockedEmailDomain(normalizedEmail)) {
+      console.warn('Rejected disposable/undeliverable email domain:', normalizedEmail);
+      return {
+        statusCode: 400,
+        headers,
+        body: JSON.stringify({
+          error: 'Please use your work email address. Temporary or disposable email addresses are not accepted.',
+          code: 'EMAIL_DOMAIN_BLOCKED'
+        })
+      };
+    }
 
     // Optional work-email-only mode
     if (BLOCK_FREE_EMAIL_DOMAINS && isFreeEmailDomain(normalizedEmail)) {

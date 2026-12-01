@@ -2,8 +2,9 @@
  * Google reCAPTCHA v3 for all forms (/, /cards/v2, /payments/v2).
  *
  * Exposes window.getRecaptchaToken(action) -> Promise<string>.
- * The token is sent along when requesting the email OTP and checked by
- * the send-otp function. Resolves to '' when reCAPTCHA isn't configured
+ * A token is sent when requesting the email OTP (action "send_otp") and
+ * again with the lead itself (action "submit_form"); the send-otp and
+ * submit-form functions check them. Resolves to '' when reCAPTCHA isn't configured
  * (no RECAPTCHA_SITE_KEY on the server) or its script could not load.
  */
 (function () {

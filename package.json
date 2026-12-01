@@ -26,5 +26,9 @@
   },
   "engines": {
     "node": ">=14.0.0"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^10.7.0",
+    "disposable-email-domains": "^1.0.62"
   }
 }

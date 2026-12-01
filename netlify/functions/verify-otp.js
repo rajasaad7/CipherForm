@@ -54,7 +54,7 @@ exports.handler = async (event) => {
     }
 
     // Verify OTP using token
-    const result = verifyOTPToken(token, email, otp);
+    const result = await verifyOTPToken(event, token, email, otp);
 
     if (!result.valid) {
       return {

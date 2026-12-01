@@ -1,4 +1,72 @@
-const { checkVerifiedToken } = require('./otp-storage');
+const { checkVerifiedToken, claimVerifiedToken } = require('./otp-storage');
+const { verifyRecaptcha } = require('./recaptcha');
+
+const MAX_BODY_BYTES = 20000;
+
+// C0/C1 control characters, line/paragraph separators, bidi overrides and
+// the BOM. None of them belong in a contact form, and they are what
+// header-, log- and spreadsheet-injection payloads are built from.
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+/**
+ * Turn any submitted value into a bounded, single-line string.
+ * Anything that isn't text (objects, arrays, booleans) becomes ''.
+ */
+function cleanLine(value, max) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value)
+    .replace(CONTROL_CHARS, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+/**
+ * Same, but line breaks are kept (free-text message).
+ */
+function cleanText(value, max) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value)
+    .replace(/\r\n?/g, '\n')
+    .replace(CONTROL_CHARS, '')
+    .replace(/[^\S\n]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, max);
+}
+
+/**
+ * Build the lead from the raw request body. Every field is coerced to a
+ * clean string here, so nothing downstream sees attacker-shaped input.
+ */
+function cleanFormData(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+
+  const interests = Array.isArray(input.productInterest)
+    ? input.productInterest
+    : [input.productInterest];
+
+  return {
+    firstName: cleanLine(input.firstName, 100),
+    lastName: cleanLine(input.lastName, 100),
+    companyName: cleanLine(input.companyName, 200),
+    email: cleanLine(input.email, 254).toLowerCase(),
+    // Digits only after the +, so "+1 (202) 555-1234" and "+12025551234" match
+    phone: cleanLine(input.phone, 40).replace(/[\s().-]/g, ''),
+    linkedinUrl: cleanLine(input.linkedinUrl, 200),
+    telegram: cleanLine(input.telegram, 100),
+    productInterest: interests.map((item) => cleanLine(item, 100)).filter(Boolean).slice(0, 10),
+    message: cleanText(input.message, 2000),
+
+    utm_source: cleanLine(input.utm_source, 200),
+    utm_medium: cleanLine(input.utm_medium, 200),
+    utm_campaign: cleanLine(input.utm_campaign, 200),
+    utm_term: cleanLine(input.utm_term, 200),
+    utm_content: cleanLine(input.utm_content, 200),
+    page_url: cleanLine(input.page_url, 1000),
+    referrer: cleanLine(input.referrer, 1000) || 'Direct'
+  };
+}
 
 /**
  * Validate email format
@@ -17,38 +85,47 @@ function isValidLinkedInUrl(url) {
 }
 
 /**
- * Validate form data
+ * Validate a lead that has been through cleanFormData
  */
 function validateFormData(data) {
   const errors = [];
 
-  if (!data.firstName || data.firstName.trim().length < 2) {
+  if (data.firstName.length < 2) {
     errors.push('First name must be at least 2 characters');
   }
 
-  if (!data.email || !isValidEmail(data.email)) {
+  if (!isValidEmail(data.email)) {
     errors.push('Valid email address is required');
   }
 
-  if (!data.phone || !data.phone.trim().startsWith('+')) {
+  if (!data.phone.startsWith('+')) {
     errors.push('Phone number must start with + and include country code');
-  } else if (data.phone.trim().length > 1 && data.phone.trim()[1] === '0') {
+  } else if (data.phone[1] === '0') {
     errors.push('Invalid country code. Country codes cannot start with 0');
-  } else if (data.phone.trim().length < 10) {
+  } else if (!/^\+[1-9]\d{8,17}$/.test(data.phone)) {
     errors.push('Valid phone number with country code is required');
   }
 
   // Validate LinkedIn URL if provided
-  if (data.linkedinUrl && data.linkedinUrl.trim().length > 0) {
-    if (!isValidLinkedInUrl(data.linkedinUrl.trim())) {
-      errors.push('Please enter a valid LinkedIn profile URL (e.g., https://linkedin.com/in/yourprofile)');
-    }
+  if (data.linkedinUrl && !isValidLinkedInUrl(data.linkedinUrl)) {
+    errors.push('Please enter a valid LinkedIn profile URL (e.g., https://linkedin.com/in/yourprofile)');
   }
 
   return {
     valid: errors.length === 0,
     errors
   };
+}
+
+/**
+ * Google Sheets runs a cell as a formula when it starts with = + - or @.
+ * A leading apostrophe makes Sheets keep the value as plain text.
+ * (Not applied to the phone number: it is validated as "+digits" and
+ * can't carry a formula.)
+ */
+function sheetCell(value) {
+  const text = String(value == null ? '' : value);
+  return /^[=+\-@]/.test(text) ? `'${text}` : text;
 }
 
 /**
@@ -176,26 +253,26 @@ async function sendToWebhook(data) {
   try {
     const payload = {
       // Contact Information
-      firstName: data.firstName,
-      lastName: data.lastName || '',
-      companyName: data.companyName || '',
-      email: data.email,
+      firstName: sheetCell(data.firstName),
+      lastName: sheetCell(data.lastName),
+      companyName: sheetCell(data.companyName),
+      email: sheetCell(data.email),
       phone: data.phone,
-      linkedinUrl: data.linkedinUrl || '',
-      telegram: data.telegram || '',
-      productInterest: data.productInterest ? data.productInterest.join(', ') : '',
-      message: data.message || '',
+      linkedinUrl: sheetCell(data.linkedinUrl),
+      telegram: sheetCell(data.telegram),
+      productInterest: sheetCell(data.productInterest.join(', ')),
+      message: sheetCell(data.message),
 
       // UTM Tracking Parameters
-      utmSource: data.utm_source || '',
-      utmMedium: data.utm_medium || '',
-      utmCampaign: data.utm_campaign || '',
-      utmTerm: data.utm_term || '',
-      utmContent: data.utm_content || '',
+      utmSource: sheetCell(data.utm_source),
+      utmMedium: sheetCell(data.utm_medium),
+      utmCampaign: sheetCell(data.utm_campaign),
+      utmTerm: sheetCell(data.utm_term),
+      utmContent: sheetCell(data.utm_content),
 
       // Page Tracking
-      pageUrl: data.page_url || '',
-      referrer: data.referrer || 'Direct',
+      pageUrl: sheetCell(data.page_url),
+      referrer: sheetCell(data.referrer),
 
       // Metadata
       timestamp: new Date().toISOString(),
@@ -207,7 +284,8 @@ async function sendToWebhook(data) {
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000)
     });
 
     if (!response.ok) {
@@ -225,11 +303,13 @@ async function sendToWebhook(data) {
 
 /**
  * Lark card text is "lark_md". Strip angle brackets so user input can't
- * inject <at> / <a> tags, and collapse whitespace so the card stays tidy.
+ * inject <at> / <a> tags, square brackets so it can't build
+ * [label](url) links that hide where they point, and collapse
+ * whitespace so the card stays tidy.
  */
 function larkText(value, max = 600) {
   const text = String(value == null ? '' : value)
-    .replace(/[<>]/g, '')
+    .replace(/[<>\[\]]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return '—';
@@ -441,15 +521,33 @@ exports.handler = async (event) => {
   }
 
   try {
-    const formData = JSON.parse(event.body || '{}');
+    if ((event.body || '').length > MAX_BODY_BYTES) {
+      return {
+        statusCode: 413,
+        headers,
+        body: JSON.stringify({ error: 'Submission is too large.' })
+      };
+    }
 
-    console.log('Received form data:', {
-      ...formData,
-      verificationToken: formData.verificationToken ? '[present]' : '[missing]'
-    });
+    let rawData;
+    try {
+      rawData = JSON.parse(event.body || '{}');
+    } catch (_) {
+      return {
+        statusCode: 400,
+        headers,
+        body: JSON.stringify({ error: 'Invalid request.' })
+      };
+    }
+    if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+      rawData = {};
+    }
+
+    // Everything past this point works on cleaned strings only
+    const sanitizedData = { ...cleanFormData(rawData), submittedAt: new Date().toISOString() };
 
     // Validate form data
-    const validation = validateFormData(formData);
+    const validation = validateFormData(sanitizedData);
 
     if (!validation.valid) {
       console.error('Validation failed:', validation.errors);
@@ -466,10 +564,10 @@ exports.handler = async (event) => {
     // Spam gate: the email must have been verified by OTP. verify-otp
     // hands the browser a signed proof for that address; without a
     // valid one nothing is logged, synced or announced.
-    const verification = checkVerifiedToken(formData.verificationToken, formData.email);
+    const verification = checkVerifiedToken(rawData.verificationToken, sanitizedData.email);
 
     if (!verification.valid) {
-      console.warn('Rejected unverified submission for:', formData.email);
+      console.warn('Rejected unverified submission for:', sanitizedData.email);
       return {
         statusCode: 403,
         headers,
@@ -482,28 +580,41 @@ exports.handler = async (event) => {
       };
     }
 
-    // Sanitize data
-    const sanitizedData = {
-      firstName: formData.firstName.trim(),
-      lastName: formData.lastName ? formData.lastName.trim() : '',
-      companyName: formData.companyName ? formData.companyName.trim() : '',
-      email: formData.email.trim().toLowerCase(),
-      phone: formData.phone.trim(),
-      linkedinUrl: formData.linkedinUrl ? formData.linkedinUrl.trim() : '',
-      telegram: formData.telegram ? formData.telegram.trim() : '',
-      productInterest: formData.productInterest || [],
-      message: formData.message ? formData.message.trim() : '',
-      submittedAt: new Date().toISOString(),
+    // Bot check (reCAPTCHA v3) on the submission itself. Runs before the
+    // proof is consumed, so a failed check can simply be retried.
+    const clientIp = event.headers['x-nf-client-connection-ip']
+      || (event.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const captcha = await verifyRecaptcha(rawData.recaptchaToken, 'submit_form', clientIp);
 
-      // UTM tracking parameters
-      utm_source: formData.utm_source || '',
-      utm_medium: formData.utm_medium || '',
-      utm_campaign: formData.utm_campaign || '',
-      utm_term: formData.utm_term || '',
-      utm_content: formData.utm_content || '',
-      page_url: formData.page_url || '',
-      referrer: formData.referrer || 'Direct'
+    if (!captcha.ok) {
+      console.warn('Rejected submission on reCAPTCHA for:', sanitizedData.email);
+      return {
+        statusCode: 403,
+        headers,
+        body: JSON.stringify({ error: captcha.message, code: 'CAPTCHA_FAILED' })
+      };
+    }
+
+    const submitted = {
+      success: true,
+      message: 'Form submitted successfully',
+      data: {
+        firstName: sanitizedData.firstName,
+        lastName: sanitizedData.lastName,
+        email: sanitizedData.email
+      }
     };
+
+    // One verification records one lead. A second request carrying the
+    // same proof is either the visitor's browser retrying after a dropped
+    // response (their lead is already recorded) or a replay; both get the
+    // same answer and nothing is logged, synced or announced again.
+    const firstUse = await claimVerifiedToken(event, verification.nonce);
+
+    if (!firstUse) {
+      console.warn('Ignored repeat submission on a used verification for:', sanitizedData.email);
+      return { statusCode: 200, headers, body: JSON.stringify(submitted) };
+    }
 
     console.log('Form submission received:', {
       firstName: sanitizedData.firstName,
@@ -549,15 +660,7 @@ exports.handler = async (event) => {
     return {
       statusCode: 200,
       headers,
-      body: JSON.stringify({
-        success: true,
-        message: 'Form submitted successfully',
-        data: {
-          firstName: sanitizedData.firstName,
-          lastName: sanitizedData.lastName,
-          email: sanitizedData.email
-        }
-      })
+      body: JSON.stringify(submitted)
     };
 
   } catch (error) {

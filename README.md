@@ -257,7 +257,8 @@ TRUEEMAILER_SENDER_EMAIL=noreply@cipherbc.com
 # If unset, one is derived from TRUEEMAILER_API_KEY.
 OTP_SECRET=
 
-# Google reCAPTCHA v3 (bot check before an OTP email is sent).
+# Google reCAPTCHA v3 (bot check before an OTP email is sent, and again
+# when the lead is submitted).
 # Leave both empty to disable. Register form.cipherbc.com (and localhost
 # for local testing) as domains in the reCAPTCHA admin console.
 RECAPTCHA_SITE_KEY=
@@ -268,6 +269,12 @@ RECAPTCHA_MIN_SCORE=0.5
 # Optional: set to "true" to reject free providers (Gmail, Outlook, Yahoo...)
 # and accept work emails only. Default: all emails accepted.
 BLOCK_FREE_EMAIL_DOMAINS=false
+
+# Disposable / throwaway email domains are always refused (see
+# netlify/functions/email-policy.js). These two are optional,
+# comma-separated additions you can change without a code deploy:
+BLOCKED_EMAIL_DOMAINS=            # extra domains to refuse
+ALLOWED_EMAIL_DOMAINS=            # domains to accept even if listed as disposable
 
 # CipherBC CRM lead-intake webhook (see CIPHERBC_SETUP.md)
 CIPHERFORM_WEBHOOK_URL=https://crm.cipherbc.com/.netlify/functions/leads-webhook
@@ -300,20 +307,33 @@ netlify env:set VARIABLE_NAME "value"
 
 ```
 CipheForm/
-├── index.html              # Main form page (4-step UI)
-├── styles.css              # Responsive styling
-├── form.js                 # Frontend logic (OTP flow)
-├── embed.js                # Embed script for clients
-├── netlify.toml            # Netlify configuration
+├── public/                 # The ONLY folder Netlify serves
+│   ├── index.html          # Main form page
+│   ├── styles.css          # Responsive styling
+│   ├── form.js             # Frontend logic (OTP flow)
+│   ├── otp-step.js         # OTP step for the compact v2 forms
+│   ├── recaptcha.js        # reCAPTCHA v3 loader
+│   ├── embed.js / embed.html
+│   ├── cards/v2/           # Compact cards demo form
+│   └── payments/v2/        # Compact payments demo form
+├── netlify.toml            # Netlify configuration (publish = "public")
 ├── .env                    # Environment variables (local only)
-├── .env.example            # Template for environment variables
 ├── README.md               # This file
 └── netlify/
     └── functions/
         ├── send-otp.js     # Generate & send OTP via TrueEmailer
         ├── verify-otp.js   # Verify OTP code
-        └── submit-form.js  # Handle final form submission
+        ├── submit-form.js  # Clean, verify and record the lead
+        ├── otp-storage.js  # Signed tokens + single-use tracking (Netlify Blobs)
+        ├── email-policy.js # Disposable / undeliverable domain block
+        ├── recaptcha.js    # Server-side reCAPTCHA check
+        └── public-config.js
 ```
+
+Anything outside `public/` (function source, docs, config) is not
+reachable from the web. Keep it that way: never point `publish` at the
+repo root.
+
 
 ---
 
@@ -414,7 +434,7 @@ This applies to all three forms (`/`, `/cards/v2`, `/payments/v2`).
 
 ### Change Color Scheme
 
-Edit `styles.css` - modify CSS variables:
+Edit `public/styles.css` - modify CSS variables:
 
 ```css
 :root {
@@ -444,8 +464,8 @@ const RATE_LIMIT_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours instead of 1
 
 ### Add Form Fields
 
-1. Add input field in `index.html` (Step 3)
-2. Capture value in `form.js` (mainForm submit handler)
+1. Add input field in `public/index.html` (Step 3)
+2. Capture value in `public/form.js` (mainForm submit handler)
 3. Validate in `netlify/functions/submit-form.js`
 
 ### Custom SMS Message

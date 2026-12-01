@@ -1,6 +1,8 @@
 [build]
   functions = "netlify/functions"
-  publish = "."
+  # Only this folder is served. Function source, docs and config live
+  # outside it and must stay that way.
+  publish = "public"
 
 [functions]
   node_bundler = "esbuild"
