@@ -285,7 +285,9 @@ async function sendToWebhook(data) {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000)
+      // Generous: Apps Script is slow to respond, and giving up early
+      // only loses the confirmation that the row was written.
+      signal: AbortSignal.timeout(20000)
     });
 
     if (!response.ok) {
@@ -626,16 +628,11 @@ exports.handler = async (event) => {
       timestamp: sanitizedData.submittedAt
     });
 
-    // 1. Audit log to Google Sheets. Runs first so the log is written
-    //    even if the CRM leg runs long and the function gets cut off
-    //    mid-retry.
-    const webhookResult = await sendToWebhook(sanitizedData);
-
-    if (webhookResult.success && !webhookResult.skipped) {
-      console.log('✓ Form data sent to webhook successfully');
-    } else if (!webhookResult.skipped) {
-      console.warn('Webhook submission failed, but form accepted');
-    }
+    // 1. Audit log to Google Sheets. The request leaves first, so the
+    //    row is on its way even if the CRM leg runs long. Apps Script
+    //    can take many seconds to answer, so it is not waited on here:
+    //    the CRM sync and the Lark ping run alongside it.
+    const sheetsLog = sendToWebhook(sanitizedData);
 
     // 2. Record the lead in the CipherBC CRM — the source of truth.
     const cipherBcResult = await sendToCipherBc(sanitizedData);
@@ -654,6 +651,15 @@ exports.handler = async (event) => {
 
     if (!larkResult.success) {
       console.warn('Lark notification failed, but form accepted:', larkResult.error);
+    }
+
+    // The Sheets call has been running all along; collect its result
+    const webhookResult = await sheetsLog;
+
+    if (webhookResult.success && !webhookResult.skipped) {
+      console.log('✓ Form data sent to webhook successfully');
+    } else if (!webhookResult.skipped) {
+      console.warn('Webhook submission failed, but form accepted');
     }
 
     // Always return success to user (Sheets log records every submission for verification)
